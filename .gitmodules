@@ -14,3 +14,7 @@
 	path = microstrain_imu
 	url = https://github.com/rcv-formula/microstrain_inertial.git
 	branch = ros2
+[submodule "rp2350_steering"]
+	path = rp2350_steering
+	url = https://github.com/rcv-formula/rp2350_steering.git
+	branch = main

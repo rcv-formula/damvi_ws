@@ -4,6 +4,10 @@ from launch.substitutions import Command
 from launch.substitutions import LaunchConfiguration
 from launch.actions import DeclareLaunchArgument, SetEnvironmentVariable
 from launch.actions import IncludeLaunchDescription
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import NotEqualsSubstitution, PathJoinSubstitution
+from launch_ros.substitutions import FindPackageShare
 from lifecycle_msgs.msg import Transition
 from launch_xml.launch_description_sources import XMLLaunchDescriptionSource
 from ament_index_python.packages import get_package_share_directory
@@ -102,6 +106,10 @@ def generate_launch_description():
     )
 
     ld = LaunchDescription([joy_la, vesc_la, sensors_la, mux_la, imu_la, imu_namespace_la, imu_node_name_la, imu_debug_la, imu_param_file_la, imu_env_val_la, microstrain_node])
+    ld.add_action(DeclareLaunchArgument(
+        'rp2350_steering_port', default_value='auto',
+        description='RP2350 steering USB port, auto for discovery, or empty to disable.',
+    ))
     
     
     # imu_node = Node(
@@ -151,6 +159,17 @@ def generate_launch_description():
         name='vesc_driver_node',
         parameters=[LaunchConfiguration('vesc_config')]
     )
+    steering_port = LaunchConfiguration('rp2350_steering_port')
+    rp2350_steering = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(PathJoinSubstitution([
+            FindPackageShare('rp2350_steering'), 'launch', 'steering.launch.py',
+        ])),
+        condition=IfCondition(NotEqualsSubstitution(steering_port, '')),
+        launch_arguments={
+            'serial_port': steering_port,
+            'vesc_config': LaunchConfiguration('vesc_config'),
+        }.items(),
+    )
     urg_node = Node(
         package='urg_node',
         executable='urg_node_driver',
@@ -199,6 +218,7 @@ def generate_launch_description():
     ld.add_action(rf_input_node)
     ld.add_action(rf_joy_node)
     ld.add_action(vesc_driver_node)
+    ld.add_action(rp2350_steering)
     ld.add_action(vesc_to_odom_node)
     
 

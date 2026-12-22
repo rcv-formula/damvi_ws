@@ -1,0 +1,12 @@
+.program boot_led
+
+; One WS2812 pixel, MSB first. At 10 MHz each bit lasts 1.2 us.
+.wrap_target
+    pull block
+    set x, 23
+bitloop:
+    set pins, 1 [2]   ; 0.3 us high for either bit
+    out pins, 1 [4]   ; extend the high phase to 0.8 us for a one
+    set pins, 0 [2]
+    jmp x-- bitloop
+.wrap
