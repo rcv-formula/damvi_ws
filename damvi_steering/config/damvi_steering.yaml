@@ -1,0 +1,39 @@
+# damvi_steering_node configuration for ROS 2 Jazzy.
+# Steering-related names/defaults are the SAME as in red_damvi's
+# f1tenth_stack/config/vesc.yaml and VESC firmware conf_general.h:
+#   steering_angle_to_servo_gain   -0.52   (ackermann_to_vesc: normalized = gain * angle + offset)
+#   steering_angle_to_servo_offset  0.50   (to 1: right, to 0: left -- see original vesc.yaml)
+#   servo_min                       0.15   (vesc_driver clip of normalized servo command)
+#   servo_max                       0.85
+# VESC pwm_servo.c constants: 50 Hz, 1000..2000 us output pulse range.
+/**:
+  ros__parameters:
+    # Default: subscribe to exactly the steering topic that vesc_driver consumes.
+    # std_msgs/msg/Float64, already normalized by ackermann_to_vesc.
+    input_mode: "servo_position"
+    servo_position_topic: "commands/servo/position"
+
+    # Optional direct-angle mode (input_mode: "steering_angle") subscribes to
+    # ackermann_msgs/msg/AckermannDriveStamped and applies gain/offset here.
+    # Speed fields are ignored; only steering_angle is processed.
+    # In red_damvi the mux output is remapped to "ackermann_drive"; adjust if used.
+    ackermann_topic: "ackermann_cmd"
+
+    # --- same steering parameters as red_damvi VESC config ---
+    steering_angle_to_servo_gain: -0.52
+    steering_angle_to_servo_offset: 0.50
+    servo_min: 0.15
+    servo_max: 0.85
+
+    # --- actuator output (VESC-compatible defaults; runtime tunable) ---
+    neutral_position: 0.50          # normalized center -> 1500 us with stock pulses
+    pwm_frequency_hz: 50            # VESC SERVO_OUT_RATE_HZ; 40..400 allowed
+    pulse_min_us: 1000              # VESC SERVO_OUT_PULSE_MIN_US; 500..2500 allowed
+    pulse_max_us: 2000              # VESC SERVO_OUT_PULSE_MAX_US; 500..2500 allowed
+    servo_timeout_ms: 500           # firmware USB/link watchdog -> neutral; 0 disables
+
+    # --- ROS-side safety / transport ---
+    command_timeout_s: 0.5          # no fresh upstream steering for this long -> neutral; 0 holds last
+    command_rate_hz: 50.0           # heartbeat/command frames per second to RP2350 (1..200, startup-only)
+    serial_port: "auto"             # auto-detect USB VID:PID 2e8a:2350; or /dev/ttyACM0, COM3, socket://host:port
+    serial_baudrate: 115200         # nominal CDC line rate (USB full-speed CDC ignores it)

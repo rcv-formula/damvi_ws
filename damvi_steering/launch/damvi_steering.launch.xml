@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<!-- Standalone launch for the RP2350-Zero steering actuator bridge.
+     Usage: ros2 launch damvi_steering damvi_steering.launch.xml
+            ros2 launch damvi_steering damvi_steering.launch.xml params_file:=/path/to/custom.yaml -->
+<launch>
+  <arg name="params_file" default="$(find-pkg-share damvi_steering)/config/damvi_steering.yaml"/>
+  <node pkg="damvi_steering" exec="damvi_steering_node" name="damvi_steering_node" output="screen">
+    <param from="$(var params_file)"/>
+  </node>
+</launch>

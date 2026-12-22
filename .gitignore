@@ -52,3 +52,10 @@ https://github.com/tlswotj/2th_NtrexAHRS_lib_ROS.git
 
 # Catkin custom files
 CATKIN_IGNORE
+
+# colcon / ament_cmake (C++ package) build outputs
+install/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
