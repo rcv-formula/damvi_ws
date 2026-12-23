@@ -1,10 +1,13 @@
 <?xml version="1.0"?>
-<!-- Standalone launch for the RP2350-Zero steering actuator bridge.
-     Usage: ros2 launch damvi_steering damvi_steering.launch.xml
-            ros2 launch damvi_steering damvi_steering.launch.xml params_file:=/path/to/custom.yaml -->
+<!-- Standalone launch. Uses the same vesc.yaml as red_damvi for servo_min/servo_max.
+     ros2 launch damvi_steering damvi_steering.launch.xml [serial_port:=/dev/ttyACM0] -->
 <launch>
-  <arg name="params_file" default="$(find-pkg-share damvi_steering)/config/damvi_steering.yaml"/>
+  <arg name="serial_port" default="auto"/>
+  <arg name="vesc_config" default="$(find-pkg-share f1tenth_stack)/config/vesc.yaml"/>
+  <arg name="steering_config" default="$(find-pkg-share damvi_steering)/config/damvi_steering.yaml"/>
   <node pkg="damvi_steering" exec="damvi_steering_node" name="damvi_steering_node" output="screen">
-    <param from="$(var params_file)"/>
+    <param from="$(var steering_config)"/>
+    <param from="$(var vesc_config)"/>
+    <param name="serial_port" value="$(var serial_port)"/>
   </node>
 </launch>

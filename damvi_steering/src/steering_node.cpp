@@ -1,576 +1,371 @@
-// ROS 2 Jazzy node (C++17): VESC-bound steering topic -> RP2350-Zero USB CDC -> servo PWM.
-//
-// Default data path, using red_damvi's existing nodes unchanged:
-//   /cmd_vel -> /drive -> ackermann_mux -> ackermann_to_vesc -> commands/servo/position
-//                                                                        |
-//                                        damvi_steering_node subscribes  v
-//                                        USB CDC binary frames -> RP2350 GPIO15 PWM
-//
-// Only the normalized steering value is consumed. Motor speed/current commands and
-// the VESC serial path are never touched by this node.
-//
-// SPDX-License-Identifier: MIT
-#include "damvi_steering/protocol.hpp"
-#include "damvi_steering/serial_link.hpp"
-#include "damvi_steering/steering.hpp"
+// DAMVI RP2350-Zero steering bridge (ROS 2 Jazzy, C++17).
+// /commands/servo/position (std_msgs/Float64, normalized VESC servo position) -> USB CDC ASCII pulse
+// commands. Signal loss disables the pulse output (OFF); it never commands a servo position.
+#include "damvi_steering/steering_math.hpp"
 
-#include <ackermann_msgs/msg/ackermann_drive_stamped.hpp>
-#include <rcl_interfaces/msg/parameter_type.hpp>
-#include <rcl_interfaces/msg/set_parameters_result.hpp>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float64.hpp>
-#include <std_msgs/msg/u_int16.hpp>
 
 #include <algorithm>
-#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <functional>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <utility>
+#include <string_view>
 #include <vector>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <termios.h>
+#include <unistd.h>
 
 namespace {
 
-using damvi::protocol::AckPayload;
-using damvi::protocol::ConfigPayload;
-using damvi::protocol::TelemetryPayload;
-using damvi::transport::SerialLink;
-using damvi::transport::kUsbPid;
-using damvi::transport::kUsbVid;
-using damvi::steering::SteeringConfig;
-
 using Float64 = std_msgs::msg::Float64;
-using UInt16 = std_msgs::msg::UInt16;
-using Bool = std_msgs::msg::Bool;
-using AckermannDriveStamped = ackermann_msgs::msg::AckermannDriveStamped;
 using Clock = std::chrono::steady_clock;
 
-constexpr const char* kInputModeServoPosition = "servo_position";
-constexpr const char* kInputModeSteeringAngle = "steering_angle";
-constexpr auto kLinkRxTimeout = std::chrono::milliseconds(1000);
-constexpr auto kReconnectPeriod = std::chrono::milliseconds(1000);
-constexpr auto kConfigResendPeriod = std::chrono::milliseconds(250);
-constexpr auto kErrorLogPeriod = std::chrono::seconds(5);
-constexpr auto kWriteTimeout = std::chrono::milliseconds(50);
+constexpr int kBaudrate = 115200;
+constexpr auto kUpdatePeriod = std::chrono::milliseconds(20);
+constexpr auto kHandshakeTimeout = std::chrono::milliseconds(1000);
+constexpr auto kRetryPeriod = std::chrono::milliseconds(1000);
+constexpr auto kWriteTimeout = std::chrono::milliseconds(20);
+constexpr char kBanner[] = "DAMVI_STEERING 1\n";
 
-class DamviSteeringNode : public rclcpp::Node {
+bool readHexId(const std::filesystem::path& file, unsigned& value) {
+    std::error_code ec;
+    const auto canonical = std::filesystem::canonical(file, ec);
+    if (ec) {
+        return false;
+    }
+    std::ifstream input(canonical);
+    std::string token;
+    if (!(input >> token)) {
+        return false;
+    }
+    try {
+        std::size_t used = 0;
+        value = static_cast<unsigned>(std::stoul(token, &used, 16));
+        return used == token.size();
+    } catch (...) {
+        return false;
+    }
+}
+
+// Auto-discover exactly one DAMVI RP2350 CDC device (2e8a:2350) by sysfs VID/PID.
+std::string findSteeringDevice() {
+    namespace fs = std::filesystem;
+    std::vector<std::string> found;
+    for (int index = 0; index < 10; ++index) {
+        const std::string name = "ttyACM" + std::to_string(index);
+        const std::string dev = "/dev/" + name;
+        std::error_code ec;
+        if (::access(dev.c_str(), F_OK) != 0) {
+            continue;
+        }
+        fs::path device = fs::canonical(fs::path("/sys/class/tty") / name / "device", ec);
+        if (ec) {
+            continue;
+        }
+        for (int depth = 0; depth < 4 && !device.empty(); ++depth) {
+            unsigned vid = 0;
+            unsigned pid = 0;
+            if (readHexId(device / "idVendor", vid) && readHexId(device / "idProduct", pid)) {
+                if (vid == 0x2E8A && pid == 0x2350) {
+                    found.push_back(dev);
+                }
+                break;
+            }
+            const fs::path parent = device.parent_path();
+            if (parent == device) {
+                break;
+            }
+            device = parent;
+        }
+    }
+    if (found.empty()) {
+        throw std::runtime_error("No DAMVI RP2350 steering USB CDC port found (VID 2e8a PID 2350)");
+    }
+    if (found.size() > 1) {
+        throw std::runtime_error("Multiple DAMVI RP2350 steering devices found; set serial_port explicitly");
+    }
+    return found.front();
+}
+
+// Minimal non-blocking POSIX serial port: raw 115200 8N1, bounded writes, non-blocking reads.
+class SerialPort {
 public:
-    DamviSteeringNode() : rclcpp::Node("damvi_steering_node") {
-        input_mode_ = declare_parameter<std::string>("input_mode", kInputModeServoPosition);
-        if (input_mode_ != kInputModeServoPosition && input_mode_ != kInputModeSteeringAngle) {
-            throw std::runtime_error("input_mode must be 'servo_position' or 'steering_angle'");
+    int fd = -1;
+    int last_errno = 0;
+
+    ~SerialPort() { close(); }
+
+    bool open(const std::string& device) {
+        close();
+        fd = ::open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            last_errno = errno;
+            return false;
         }
-        servo_position_topic_ = declare_parameter<std::string>("servo_position_topic", "commands/servo/position");
-        ackermann_topic_ = declare_parameter<std::string>("ackermann_topic", "ackermann_cmd");
-
-        SteeringConfig cfg;
-        cfg.steering_angle_to_servo_gain = declare_parameter<double>("steering_angle_to_servo_gain", cfg.steering_angle_to_servo_gain);
-        cfg.steering_angle_to_servo_offset = declare_parameter<double>("steering_angle_to_servo_offset", cfg.steering_angle_to_servo_offset);
-        cfg.servo_min = declare_parameter<double>("servo_min", cfg.servo_min);
-        cfg.servo_max = declare_parameter<double>("servo_max", cfg.servo_max);
-        cfg.neutral_position = declare_parameter<double>("neutral_position", cfg.neutral_position);
-        cfg.pwm_frequency_hz = static_cast<int>(declare_parameter<std::int64_t>("pwm_frequency_hz", cfg.pwm_frequency_hz));
-        cfg.pulse_min_us = static_cast<int>(declare_parameter<std::int64_t>("pulse_min_us", cfg.pulse_min_us));
-        cfg.pulse_max_us = static_cast<int>(declare_parameter<std::int64_t>("pulse_max_us", cfg.pulse_max_us));
-        cfg.servo_timeout_ms = static_cast<int>(declare_parameter<std::int64_t>("servo_timeout_ms", cfg.servo_timeout_ms));
-        cfg.command_timeout_s = declare_parameter<double>("command_timeout_s", cfg.command_timeout_s);
-        cfg.command_rate_hz = declare_parameter<double>("command_rate_hz", cfg.command_rate_hz);
-
-        const std::string serial_port = declare_parameter<std::string>("serial_port", "auto");
-        serial_port_ = serial_port;
-        serial_baudrate_ = static_cast<int>(declare_parameter<std::int64_t>("serial_baudrate", 115200));
-        if (serial_baudrate_ <= 0) {
-            throw std::runtime_error("serial_baudrate must be positive");
+        termios tio{};
+        if (::tcgetattr(fd, &tio) != 0) {
+            return fail(errno);
         }
-        const auto validation = cfg.validate();
-        if (!validation.ok) {
-            throw std::runtime_error("invalid steering configuration: " + validation.reason);
+        ::cfmakeraw(&tio);
+        tio.c_cflag |= static_cast<tcflag_t>(CLOCAL | CREAD);
+#ifdef CRTSCTS
+        tio.c_cflag &= static_cast<tcflag_t>(~CRTSCTS);
+#endif
+        tio.c_cc[VMIN] = 0;
+        tio.c_cc[VTIME] = 0;
+        ::cfsetispeed(&tio, B115200);
+        ::cfsetospeed(&tio, B115200);
+        if (::tcsetattr(fd, TCSANOW, &tio) != 0) {
+            return fail(errno);
         }
-        config_ = cfg;
+        ::tcflush(fd, TCIOFLUSH);
+        return true;
+    }
 
-        link_ = std::make_unique<SerialLink>(serial_port, serial_baudrate_, kUsbVid, kUsbPid,
-                                              static_cast<double>(kWriteTimeout.count()) / 1000.0);
-
-        if (input_mode_ == kInputModeServoPosition) {
-            servo_sub_ = create_subscription<Float64>(
-                servo_position_topic_, 10, std::bind(&DamviSteeringNode::onServoPosition, this, std::placeholders::_1));
-        } else {
-            ackermann_sub_ = create_subscription<AckermannDriveStamped>(
-                ackermann_topic_, 10, std::bind(&DamviSteeringNode::onAckermann, this, std::placeholders::_1));
-        }
-
-        applied_position_pub_ = create_publisher<Float64>("~/applied_position", 10);
-        applied_pulse_pub_ = create_publisher<UInt16>("~/applied_pulse_us", 10);
-        failsafe_pub_ = create_publisher<Bool>("~/failsafe_active", 10);
-        link_ready_pub_ = create_publisher<Bool>("~/link_ready", 10);
-
-        param_callback_handle_ = add_on_set_parameters_callback(
-            std::bind(&DamviSteeringNode::onSetParameters, this, std::placeholders::_1));
-
-        const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::duration<double>(1.0 / config_.command_rate_hz));
-        timer_ = create_wall_timer(period, std::bind(&DamviSteeringNode::onTimer, this));
-
-        std::ostringstream oss;
-        oss << "damvi_steering_node started: input_mode=" << input_mode_
-            << ", topic=" << (input_mode_ == kInputModeServoPosition ? servo_position_topic_ : ackermann_topic_)
-            << ", servo=[" << config_.servo_min << ", " << config_.servo_max << "] neutral=" << config_.neutral_position
-            << ", PWM=" << config_.pwm_frequency_hz << " Hz, pulses=" << config_.pulse_min_us << ".." << config_.pulse_max_us
-            << " us, rate=" << config_.command_rate_hz << " Hz, servo_timeout=" << config_.servo_timeout_ms
-            << " ms, command_timeout=" << config_.command_timeout_s << " s, serial=" << serial_port_ << " (" << serial_baudrate_ << " baud)";
-        info(oss.str());
-        if (input_mode_ == kInputModeServoPosition) {
-            info("servo_position mode: the incoming Float64 is already normalized by ackermann_to_vesc; "
-                 "steering_angle_to_servo_gain/offset are not applied twice (they remain active in steering_angle mode).");
+    void close() {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
         }
     }
 
-    ~DamviSteeringNode() override { shutdownActuator(); }
+    std::string error() const { return std::strerror(last_errno); }
 
-    void shutdownActuator() {
-        if (shutdown_done_) {
-            return;
+    bool write(std::string_view data) {
+        std::size_t offset = 0;
+        const auto deadline = Clock::now() + kWriteTimeout;
+        while (offset < data.size()) {
+            const ssize_t written = ::write(fd, data.data() + offset, data.size() - offset);
+            if (written > 0) {
+                offset += static_cast<std::size_t>(written);
+                continue;
+            }
+            if (written < 0 && errno == EINTR) {
+                continue;
+            }
+            if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                const auto now = Clock::now();
+                if (now >= deadline) {
+                    last_errno = ETIMEDOUT;
+                    return false;
+                }
+                const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                pollfd pfd{fd, POLLOUT, 0};
+                if (::poll(&pfd, 1, static_cast<int>(std::min<long long>(remaining_ms, 20))) < 0 && errno != EINTR) {
+                    last_errno = errno;
+                    return false;
+                }
+                continue;
+            }
+            last_errno = written == 0 ? EPIPE : errno;
+            return false;
         }
-        shutdown_done_ = true;
-        if (link_ && link_->connected()) {
-            const auto frame = encodeSetSteer(nextSeq(), config_.neutral_position);
-            (void)link_->writeFrame(frame.data(), frame.size());
-            // Give the CDC endpoint a brief moment to drain the final neutral frame.
-            rclcpp::sleep_for(std::chrono::milliseconds(50));
-            (void)link_->poll();
+        return true;
+    }
+
+    bool readAvailable(std::string& reply) {
+        char buffer[64];
+        for (;;) {
+            const ssize_t count = ::read(fd, buffer, sizeof(buffer));
+            if (count > 0) {
+                reply.append(buffer, static_cast<std::size_t>(count));
+                continue;
+            }
+            if (count == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+                return true;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            last_errno = errno;
+            return false;
         }
-        if (link_) {
-            link_->close();
-        }
-        link_ready_ = false;
-        publishBool(link_ready_pub_, false);
     }
 
 private:
-    static std::vector<std::uint8_t> encodeSetSteer(std::uint16_t seq, double target) {
-        const float position = static_cast<float>(target);
-        std::array<std::uint8_t, damvi::protocol::kMaxFrame> buffer{};
-        const std::size_t length =
-            damvi::protocol::encode(damvi::protocol::kMsgSetSteer, seq, &position, sizeof(position), buffer);
-        return std::vector<std::uint8_t>(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(length));
+    bool fail(int error_number) {
+        last_errno = error_number;
+        close();
+        return false;
     }
+};
 
-    static std::vector<std::uint8_t> encodeSetConfig(std::uint16_t seq, const SteeringConfig& cfg) {
-        ConfigPayload payload{};
-        payload.pwm_frequency_hz = static_cast<std::uint16_t>(cfg.pwm_frequency_hz);
-        payload.pulse_min_us = static_cast<std::uint16_t>(cfg.pulse_min_us);
-        payload.pulse_max_us = static_cast<std::uint16_t>(cfg.pulse_max_us);
-        payload.servo_timeout_ms = static_cast<std::uint16_t>(cfg.servo_timeout_ms);
-        payload.servo_min = static_cast<float>(cfg.servo_min);
-        payload.servo_max = static_cast<float>(cfg.servo_max);
-        payload.neutral_position = static_cast<float>(cfg.neutral_position);
-        std::array<std::uint8_t, damvi::protocol::kMaxFrame> buffer{};
-        const std::size_t length =
-            damvi::protocol::encode(damvi::protocol::kMsgSetConfig, seq, &payload, sizeof(payload), buffer);
-        return std::vector<std::uint8_t>(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(length));
-    }
+rcl_interfaces::msg::ParameterDescriptor readOnly(const char* description) {
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.description = description;
+    descriptor.read_only = true;
+    return descriptor;
+}
 
-    void info(const std::string& text) { RCLCPP_INFO(get_logger(), "%s", text.c_str()); }
-    void warn(const std::string& text) { RCLCPP_WARN(get_logger(), "%s", text.c_str()); }
-    void error(const std::string& text) { RCLCPP_ERROR(get_logger(), "%s", text.c_str()); }
+class SteeringNode : public rclcpp::Node {
+public:
+    SteeringNode() : rclcpp::Node("damvi_steering_node") {
+        serial_port_ = declare_parameter<std::string>(
+            "serial_port", "auto", readOnly("RP2350 USB CDC port, or auto for a single DAMVI RP2350"));
+        servo_min_ = declare_parameter<double>("servo_min", damvi::steering::kDefaultServoMin,
+                                              readOnly("Normalized steering lower limit (from vesc.yaml)"));
+        servo_max_ = declare_parameter<double>("servo_max", damvi::steering::kDefaultServoMax,
+                                              readOnly("Normalized steering upper limit (from vesc.yaml)"));
+        pulse_min_us_ = declare_parameter<std::int64_t>("pulse_min_us", damvi::steering::kDefaultPulseMinUs,
+                                                       readOnly("Servo pulse at normalized position 0"));
+        pulse_max_us_ = declare_parameter<std::int64_t>("pulse_max_us", damvi::steering::kDefaultPulseMaxUs,
+                                                       readOnly("Servo pulse at normalized position 1"));
+        command_timeout_s_ = declare_parameter<double>("command_timeout_s", damvi::steering::kDefaultCommandTimeoutS,
+                                                       readOnly("No valid steering message for this long -> output OFF"));
 
-    void publishBool(const rclcpp::Publisher<Bool>::SharedPtr& publisher, bool value) {
-        if (!publisher) {
-            return;
+        if (serial_port_.empty()) {
+            throw std::runtime_error("serial_port must identify the RP2350 USB CDC port");
         }
-        Bool msg;
-        msg.data = value;
-        publisher->publish(msg);
-    }
-
-    void setLinkReady(bool ready) {
-        if (link_ready_ == ready) {
-            return;
+        if (!damvi::steering::validLimits(servo_min_, servo_max_, pulse_min_us_, pulse_max_us_)) {
+            throw std::runtime_error("need 0 <= servo_min <= servo_max <= 1 and 500 <= pulse_min_us < pulse_max_us <= 2500");
         }
-        link_ready_ = ready;
-        publishBool(link_ready_pub_, ready);
-    }
-
-    std::uint16_t nextSeq() noexcept {
-        const std::uint16_t seq = seq_;
-        seq_ = static_cast<std::uint16_t>(seq_ + 1u);
-        return seq;
-    }
-
-    // ------------------------------------------------------------------ inputs
-    void acceptInput(double value) {
-        if (!std::isfinite(value)) {
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "ignoring non-finite steering input");
-            return;
+        if (!std::isfinite(command_timeout_s_) || command_timeout_s_ <= 0.0) {
+            throw std::runtime_error("command_timeout_s must be finite and positive");
         }
-        last_input_value_ = value;
-        last_input_time_ = Clock::now();
-        stale_reported_ = false;
+
+        subscription_ = create_subscription<Float64>(
+            "commands/servo/position", 1, std::bind(&SteeringNode::onCommand, this, std::placeholders::_1));
+        timer_ = create_wall_timer(kUpdatePeriod, std::bind(&SteeringNode::update, this));
+        RCLCPP_INFO(get_logger(), "damvi_steering_node started: servo=[%.2f, %.2f], pulse=[%ld, %ld] us, timeout=%.2f s, serial=%s",
+                    servo_min_, servo_max_, static_cast<long>(pulse_min_us_), static_cast<long>(pulse_max_us_),
+                    command_timeout_s_, serial_port_.c_str());
     }
 
-    // commands/servo/position is std_msgs/Float64: normalized VESC servo position 0..1.
-    void onServoPosition(const Float64::SharedPtr msg) { acceptInput(msg->data); }
+    ~SteeringNode() override { closeLink(true); }
 
-    // Optional direct-angle mode: process steering only; speed is intentionally ignored.
-    // Store the raw angle so the gain/offset can be tuned live without waiting for a new message.
-    void onAckermann(const AckermannDriveStamped::SharedPtr msg) {
-        const double angle = msg->drive.steering_angle;
-        if (!std::isfinite(angle)) {
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "ignoring non-finite steering angle");
-            return;
-        }
-        acceptInput(angle);
-    }
-
-    bool inputIsFresh(Clock::time_point now) const {
-        if (!last_input_value_.has_value() || !last_input_time_.has_value()) {
-            return false;
-        }
-        if (config_.command_timeout_s <= 0.0) {
-            return true;
-        }
-        const auto age = std::chrono::duration<double>(now - *last_input_time_).count();
-        return age <= config_.command_timeout_s;
-    }
-
-    double desiredPosition(Clock::time_point now) {
-        if (inputIsFresh(now)) {
-            std::optional<double> normalized;
-            if (input_mode_ == kInputModeSteeringAngle) {
-                normalized = config_.angleToNormalized(*last_input_value_);
-            } else {
-                normalized = *last_input_value_;
+    void closeLink(bool send_off) {
+        if (port_.fd >= 0) {
+            if (send_off && !handshake_deadline_.has_value()) {
+                (void)port_.write("OFF\n");
             }
-            if (normalized.has_value()) {
-                if (const auto clipped = config_.clipped(*normalized)) {
-                    return *clipped;
-                }
-            }
-            return config_.neutral_position;
+            port_.close();
         }
-        // No command yet, or upstream went silent: hold/return to neutral.
-        if (last_input_time_.has_value() && !stale_reported_) {
-            stale_reported_ = true;
-            std::ostringstream oss;
-            oss << "no fresh steering command for >" << config_.command_timeout_s
-                << " s; commanding neutral position " << config_.neutral_position;
-            warn(oss.str());
-        }
-        return config_.neutral_position;
+        reply_.clear();
+        handshake_deadline_.reset();
+        command_.reset();
     }
 
-    // --------------------------------------------------------------- parameters
-    rcl_interfaces::msg::SetParametersResult onSetParameters(const std::vector<rclcpp::Parameter>& parameters) {
-        rcl_interfaces::msg::SetParametersResult result;
-        result.successful = false;
-        SteeringConfig candidate = config_;
-        std::vector<std::string> changed;
+private:
+    struct Command {
+        double position;
+        Clock::time_point received_at;
+    };
 
-        for (const auto& param : parameters) {
-            const std::string& name = param.get_name();
-            if (!damvi::steering::isDynamicParameter(name)) {
-                result.reason = "'" + name + "' is read-only at runtime; restart the node to change it";
-                return result;
-            }
-            const bool wants_int = name == "pwm_frequency_hz" || name == "pulse_min_us" || name == "pulse_max_us" ||
-                                   name == "servo_timeout_ms";
-            if (wants_int) {
-                if (param.get_type() != rcl_interfaces::msg::ParameterType::PARAMETER_INTEGER) {
-                    result.reason = name + " must be an integer";
-                    return result;
-                }
-                const auto value = param.get_value<std::int64_t>();
-                if (value < -2147483648LL || value > 2147483647LL) {
-                    result.reason = name + " is out of range";
-                    return result;
-                }
-                const int int_value = static_cast<int>(value);
-                if (name == "pwm_frequency_hz") candidate.pwm_frequency_hz = int_value;
-                else if (name == "pulse_min_us") candidate.pulse_min_us = int_value;
-                else if (name == "pulse_max_us") candidate.pulse_max_us = int_value;
-                else candidate.servo_timeout_ms = int_value;
-            } else {
-                if (param.get_type() != rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE) {
-                    result.reason = name + " must be a floating-point number";
-                    return result;
-                }
-                const auto value = param.get_value<double>();
-                if (name == "steering_angle_to_servo_gain") candidate.steering_angle_to_servo_gain = value;
-                else if (name == "steering_angle_to_servo_offset") candidate.steering_angle_to_servo_offset = value;
-                else if (name == "servo_min") candidate.servo_min = value;
-                else if (name == "servo_max") candidate.servo_max = value;
-                else if (name == "neutral_position") candidate.neutral_position = value;
-                else if (name == "command_timeout_s") candidate.command_timeout_s = value;
-                else {
-                    result.reason = name + " is not supported";
-                    return result;
-                }
-            }
-            changed.push_back(name);
-        }
-
-        const auto validation = candidate.validate();
-        if (!validation.ok) {
-            result.reason = validation.reason;
-            return result;
-        }
-        if (!changed.empty()) {
-            const double previous_min = config_.servo_min;
-            const double previous_max = config_.servo_max;
-            config_ = candidate;
-            // Push actuator-affecting values to the RP2350 before more steering frames.
-            config_dirty_ = true;
-            config_seq_.reset();
-            config_resend_at_ = Clock::time_point{};
-            std::ostringstream oss;
-            oss << "steering parameters updated: ";
-            for (std::size_t i = 0; i < changed.size(); ++i) {
-                if (i > 0) oss << ", ";
-                const std::string& name = changed[i];
-                if (name == "steering_angle_to_servo_gain") oss << name << "=" << candidate.steering_angle_to_servo_gain;
-                else if (name == "steering_angle_to_servo_offset") oss << name << "=" << candidate.steering_angle_to_servo_offset;
-                else if (name == "servo_min") oss << name << "=" << candidate.servo_min;
-                else if (name == "servo_max") oss << name << "=" << candidate.servo_max;
-                else if (name == "neutral_position") oss << name << "=" << candidate.neutral_position;
-                else if (name == "pwm_frequency_hz") oss << name << "=" << candidate.pwm_frequency_hz;
-                else if (name == "pulse_min_us") oss << name << "=" << candidate.pulse_min_us;
-                else if (name == "pulse_max_us") oss << name << "=" << candidate.pulse_max_us;
-                else if (name == "servo_timeout_ms") oss << name << "=" << candidate.servo_timeout_ms;
-                else if (name == "command_timeout_s") oss << name << "=" << candidate.command_timeout_s;
-            }
-            info(oss.str());
-            if (previous_min != candidate.servo_min || previous_max != candidate.servo_max) {
-                stale_reported_ = false;
-            }
-        }
-        result.successful = true;
-        result.reason = "ok";
-        return result;
-    }
-
-    // ---------------------------------------------------------------- link I/O
-    void dropLink(Clock::time_point now, const std::string& reason) {
-        const bool was_ready = link_ready_;
-        link_->close();
-        setLinkReady(false);
-        config_dirty_ = true;
-        config_seq_.reset();
-        next_connect_attempt_ = now + kReconnectPeriod;
-        if (was_ready) {
-            error("serial link lost (" + reason + "); firmware watchdog will center steering");
-        } else if (now - last_error_log_time_ >= kErrorLogPeriod) {
-            last_error_log_time_ = now;
-            warn("steering actuator unavailable: " + reason);
+    void onCommand(const Float64::SharedPtr message) {
+        if (std::isfinite(message->data)) {
+            command_ = Command{message->data, Clock::now()};
+        } else {
+            command_.reset();  // invalid input immediately disables output on the next update
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Invalid servo position; output OFF");
         }
     }
 
-    void handleFrame(const damvi::protocol::Frame& frame, Clock::time_point now) {
-        using namespace damvi::protocol;
-        last_rx_time_ = now;
-        if (frame.type == kMsgAck) {
-            if (frame.length != sizeof(AckPayload)) {
-                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "malformed ACK ignored (length %u)", frame.length);
-                return;
-            }
-            AckPayload ack{};
-            std::memcpy(&ack, frame.payload.data(), sizeof(ack));
-            if (ack.acked_type == kMsgSetConfig) {
-                // Ignore ACKs for superseded configuration frames.
-                if (config_seq_.has_value() && frame.seq == *config_seq_) {
-                    if (ack.status == Status::Ok) {
-                        config_dirty_ = false;
-                        config_seq_.reset();
-                        if (!link_ready_) {
-                            link_ready_ = true;
-                            publishBool(link_ready_pub_, true);
-                        }
-                        std::ostringstream oss;
-                        oss << "RP2350 configuration applied: servo=[" << config_.servo_min << ", " << config_.servo_max
-                            << "], neutral=" << config_.neutral_position << ", PWM=" << ack.pwm_frequency_hz << " Hz";
-                        info(oss.str());
-                    } else {
-                        config_seq_.reset();
-                        config_resend_at_ = now + kConfigResendPeriod;
-                        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
-                                              "firmware rejected steering configuration (status %u)", static_cast<unsigned>(ack.status));
-                    }
-                }
-            } else if (ack.acked_type == kMsgSetSteer) {
-                if (ack.status == Status::Ok) {
-                    ++steer_acks_;
-                } else {
-                    ++steer_nacks_;
-                    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-                                         "firmware rejected SET_STEER (status %u)", static_cast<unsigned>(ack.status));
-                }
-            } else if (ack.status != Status::Ok) {
-                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-                                     "firmware returned error %u for request type 0x%02x",
-                                     static_cast<unsigned>(ack.status), static_cast<unsigned>(ack.acked_type));
-            }
-        } else if (frame.type == kMsgTelemetry) {
-            if (frame.length != sizeof(TelemetryPayload)) {
-                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "malformed telemetry ignored (length %u)", frame.length);
-                return;
-            }
-            TelemetryPayload telemetry{};
-            std::memcpy(&telemetry, frame.payload.data(), sizeof(telemetry));
-            last_telemetry_ = telemetry;
-            ++telemetry_count_;
-            if (!firmware_version_logged_) {
-                firmware_version_logged_ = true;
-                std::ostringstream oss;
-                oss << "RP2350 steering firmware v" << ((telemetry.fw_version >> 8) & 0xFF) << "."
-                    << (telemetry.fw_version & 0xFF) << " telemetry online (pulse=" << telemetry.applied_pulse_us
-                    << " us, failsafe=" << ((telemetry.flags & kFlagFailsafeActive) != 0 ? "true" : "false")
-                    << ", status_led_on=" << ((telemetry.flags & kFlagStatusLedOn) != 0 ? "true" : "false") << ")";
-                info(oss.str());
-            }
-            Float64 position_msg;
-            position_msg.data = telemetry.applied_position;
-            applied_position_pub_->publish(position_msg);
-            UInt16 pulse_msg;
-            pulse_msg.data = telemetry.applied_pulse_us;
-            applied_pulse_pub_->publish(pulse_msg);
-            publishBool(failsafe_pub_, (telemetry.flags & kFlagFailsafeActive) != 0);
-            // Periodic link status alongside telemetry so late subscribers observe it.
-            publishBool(link_ready_pub_, link_ready_);
-        }
-        // Other device->host types are ignored for forward compatibility.
+    void fail(const std::string& reason, Clock::time_point now) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Steering USB %s: %s", serial_port_.c_str(), reason.c_str());
+        closeLink(false);
+        retry_at_ = now + kRetryPeriod;
     }
 
-    void onTimer() {
+    void update() {
         const auto now = Clock::now();
-
-        if (link_->connected()) {
-            for (const auto& frame : link_->poll()) {
-                handleFrame(frame, now);
-            }
-            if (!link_->connected()) {
-                dropLink(now, link_->lastError().empty() ? "serial transport error" : link_->lastError());
-            } else if (now - last_rx_time_ > kLinkRxTimeout) {
-                dropLink(now, "no telemetry/ACK from RP2350 for >1 s");
-            }
-        } else if (now >= next_connect_attempt_) {
-            next_connect_attempt_ = now + kReconnectPeriod;
-            if (link_->open()) {
-                last_rx_time_ = now;
-                config_dirty_ = true;
-                config_seq_.reset();
-                config_resend_at_ = Clock::time_point{};
-                no_device_logged_ = false;
-                info("opened steering actuator serial port " + link_->port() + "; configuring RP2350");
-            } else if (!no_device_logged_ || (serial_port_ != "auto" && !serial_port_.empty())) {
-                no_device_logged_ = true;
-                last_error_log_time_ = now;
-                warn("waiting for steering actuator on " + serial_port_ + ": " + link_->lastError());
-            }
-        }
-
-        if (link_->connected() && (config_dirty_ || config_seq_.has_value())) {
-            if (!config_seq_.has_value() && now >= config_resend_at_) {
-                const std::uint16_t seq = nextSeq();
-                const auto frame = encodeSetConfig(seq, config_);
-                if (!link_->writeFrame(frame.data(), frame.size())) {
-                    dropLink(now, link_->lastError().empty() ? "write failed" : link_->lastError());
-                    return;
-                }
-                config_seq_ = seq;
-                config_resend_at_ = now + kConfigResendPeriod;
-            } else if (config_dirty_ && config_seq_.has_value() && now >= config_resend_at_) {
-                // No ACK for pending configuration yet: resend with a fresh sequence.
-                const std::uint16_t seq = nextSeq();
-                const auto frame = encodeSetConfig(seq, config_);
-                if (!link_->writeFrame(frame.data(), frame.size())) {
-                    dropLink(now, link_->lastError().empty() ? "write failed" : link_->lastError());
-                    return;
-                }
-                config_seq_ = seq;
-                config_resend_at_ = now + kConfigResendPeriod;
-            }
-            if (config_dirty_) {
-                // Never send steering under an unacknowledged configuration change.
+        if (port_.fd < 0) {
+            if (now < retry_at_) {
                 return;
             }
-        }
-
-        if (!link_->connected() || !link_ready_) {
+            try {
+                const std::string device = serial_port_ == "auto" ? findSteeringDevice() : serial_port_;
+                if (!port_.open(device)) {
+                    throw std::runtime_error("open " + device + ": " + port_.error());
+                }
+                reply_.clear();
+                if (!port_.write("HELLO\n")) {
+                    throw std::runtime_error("write HELLO: " + port_.error());
+                }
+                handshake_deadline_ = now + kHandshakeTimeout;
+                connected_device_ = device;
+            } catch (const std::exception& error) {
+                fail(error.what(), now);
+            }
             return;
         }
 
-        const double target = desiredPosition(now);
-        const auto frame = encodeSetSteer(nextSeq(), target);
-        if (!link_->writeFrame(frame.data(), frame.size())) {
-            dropLink(now, link_->lastError().empty() ? "write failed" : link_->lastError());
+        if (handshake_deadline_.has_value()) {
+            if (!port_.readAvailable(reply_)) {
+                fail("read: " + port_.error(), now);
+                return;
+            }
+            if (reply_.compare(0, sizeof(kBanner) - 1, kBanner) == 0) {
+                handshake_deadline_.reset();
+                command_.reset();
+                RCLCPP_INFO(get_logger(), "Steering firmware connected on %s", connected_device_.c_str());
+            } else if (now >= *handshake_deadline_ || reply_.size() >= 64) {
+                fail("RP2350 steering firmware did not identify itself", now);
+            }
+            return;
+        }
+
+        if (!command_.has_value() ||
+            std::chrono::duration<double>(now - command_->received_at).count() > command_timeout_s_) {
+            if (!port_.write("OFF\n")) {
+                fail("write OFF: " + port_.error(), now);
+            }
+            return;
+        }
+
+        const int pulse_us = damvi::steering::positionToPulseUs(command_->position, servo_min_, servo_max_,
+                                                                 pulse_min_us_, pulse_max_us_);
+        char frame[16];
+        const int length = std::snprintf(frame, sizeof(frame), "P%04d\n", pulse_us);
+        if (!port_.write(std::string_view(frame, static_cast<std::size_t>(length)))) {
+            fail("write command: " + port_.error(), now);
         }
     }
 
-    std::string input_mode_;
-    std::string servo_position_topic_;
-    std::string ackermann_topic_;
     std::string serial_port_;
-    int serial_baudrate_ = 115200;
-    SteeringConfig config_{};
+    std::string connected_device_;
+    double servo_min_ = 0.0;
+    double servo_max_ = 0.0;
+    std::int64_t pulse_min_us_ = 0;
+    std::int64_t pulse_max_us_ = 0;
+    double command_timeout_s_ = 0.0;
 
-    rclcpp::Subscription<Float64>::SharedPtr servo_sub_;
-    rclcpp::Subscription<AckermannDriveStamped>::SharedPtr ackermann_sub_;
-    rclcpp::Publisher<Float64>::SharedPtr applied_position_pub_;
-    rclcpp::Publisher<UInt16>::SharedPtr applied_pulse_pub_;
-    rclcpp::Publisher<Bool>::SharedPtr failsafe_pub_;
-    rclcpp::Publisher<Bool>::SharedPtr link_ready_pub_;
-    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
+    SerialPort port_;
+    std::string reply_;
+    std::optional<Clock::time_point> handshake_deadline_;
+    Clock::time_point retry_at_{};
+    std::optional<Command> command_;
+
+    rclcpp::Subscription<Float64>::SharedPtr subscription_;
     rclcpp::TimerBase::SharedPtr timer_;
-    std::unique_ptr<SerialLink> link_;
-
-    std::optional<double> last_input_value_;
-    std::optional<Clock::time_point> last_input_time_;
-    bool stale_reported_ = false;
-
-    std::uint16_t seq_ = 0;
-    bool link_ready_ = false;
-    bool config_dirty_ = true;
-    std::optional<std::uint16_t> config_seq_;
-    Clock::time_point config_resend_at_{};
-    Clock::time_point last_rx_time_{};
-    Clock::time_point next_connect_attempt_{};
-    Clock::time_point last_error_log_time_{};
-    bool no_device_logged_ = false;
-    std::optional<TelemetryPayload> last_telemetry_;
-    std::uint64_t telemetry_count_ = 0;
-    std::uint64_t steer_acks_ = 0;
-    std::uint64_t steer_nacks_ = 0;
-    bool firmware_version_logged_ = false;
-    bool shutdown_done_ = false;
 };
 
 }  // namespace
 
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
-    std::shared_ptr<DamviSteeringNode> node;
     try {
-        node = std::make_shared<DamviSteeringNode>();
+        auto node = std::make_shared<SteeringNode>();
         rclcpp::spin(node);
-    } catch (const std::exception& exc) {
-        RCLCPP_FATAL(rclcpp::get_logger("damvi_steering_node"), "damvi_steering_node stopped: %s", exc.what());
-        if (node) {
-            node->shutdownActuator();
-        }
+        node->closeLink(true);
+    } catch (const std::exception& error) {
+        RCLCPP_FATAL(rclcpp::get_logger("damvi_steering_node"), "damvi_steering_node stopped: %s", error.what());
         if (rclcpp::ok()) {
             rclcpp::shutdown();
         }
         return 1;
-    }
-    if (node) {
-        node->shutdownActuator();
     }
     if (rclcpp::ok()) {
         rclcpp::shutdown();

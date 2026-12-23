@@ -1,7 +1,9 @@
 from launch import LaunchDescription
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch.substitutions import Command
 from launch.substitutions import LaunchConfiguration
+from launch.substitutions import NotEqualsSubstitution
 from launch.actions import DeclareLaunchArgument, SetEnvironmentVariable
 from launch.actions import IncludeLaunchDescription
 from launch.conditions import IfCondition
@@ -83,11 +85,11 @@ def generate_launch_description():
     steering_la = DeclareLaunchArgument(
         'steering_config',
         default_value=steering_config,
-        description='Steering actuator parameters for damvi_steering_node (RP2350-Zero servo output)')
-    use_rp2350_steering_la = DeclareLaunchArgument(
-        'use_rp2350_steering',
-        default_value='true',
-        description='Run damvi_steering_node: VESC steering topic commands/servo/position -> RP2350 USB servo PWM')
+        description='RP2350 steering pulse calibration YAML (B200 measured pulse endpoints)')
+    rp2350_port_la = DeclareLaunchArgument(
+        'rp2350_steering_port',
+        default_value='auto',
+        description='RP2350 steering USB port; auto for one DAMVI RP2350, empty string disables the bridge')
     
     imu_namespace_la = DeclareLaunchArgument('namespace',   default_value='/',                description='Namespace to use when launching the nodes in this launch file')
     imu_node_name_la = DeclareLaunchArgument('node_name',   default_value=_PACKAGE_NAME,      description='Name to give the Microstrain Inertial Driver node')
@@ -115,7 +117,7 @@ def generate_launch_description():
       ]
     )
 
-    ld = LaunchDescription([joy_la, vesc_la, sensors_la, mux_la, imu_la, steering_la, use_rp2350_steering_la, imu_namespace_la, imu_node_name_la, imu_debug_la, imu_param_file_la, imu_env_val_la, microstrain_node])
+    ld = LaunchDescription([joy_la, vesc_la, sensors_la, mux_la, imu_la, steering_la, rp2350_port_la, imu_namespace_la, imu_node_name_la, imu_debug_la, imu_param_file_la, imu_env_val_la, microstrain_node])
     
     
     # imu_node = Node(
@@ -202,18 +204,21 @@ def generate_launch_description():
         name='vesc_to_odom_node',
         parameters=[LaunchConfiguration('vesc_config')]
     )
-    # Steering-only actuator bridge (C++). It subscribes to the same
-    # normalized topic vesc_driver consumes and forwards the value over USB CDC
-    # to the RP2350-Zero which generates the servo PWM on GPIO15. Traction
-    # motor topics and the VESC serial connection are left untouched.
+    # Steering-only C++ bridge: commands/servo/position -> USB CDC -> RP2350 GPIO15 PWM.
+    # Uses vesc_config for servo_min/servo_max. Empty rp2350_steering_port disables it.
+    steering_port = LaunchConfiguration('rp2350_steering_port')
     rp2350_steering_node = Node(
         package='damvi_steering',
         executable='damvi_steering_node',
         name='damvi_steering_node',
         output='screen',
         emulate_tty=True,
-        parameters=[LaunchConfiguration('steering_config')],
-        condition=IfCondition(LaunchConfiguration('use_rp2350_steering'))
+        parameters=[
+            LaunchConfiguration('steering_config'),
+            LaunchConfiguration('vesc_config'),
+            {'serial_port': ParameterValue(steering_port, value_type=str)},
+        ],
+        condition=IfCondition(NotEqualsSubstitution(steering_port, ''))
     )
 
     

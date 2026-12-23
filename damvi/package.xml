@@ -11,6 +11,7 @@
   <!-- 실행 시 필요한 의존(런치 파일만 있다면 필수는 아니지만 권장) -->
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>damvi_steering</exec_depend>
 
   <!-- ROS2 ament_cmake임을 명시적으로 선언 -->
   <export>

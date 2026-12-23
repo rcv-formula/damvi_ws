@@ -2,11 +2,10 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>damvi_steering</name>
-  <version>1.0.0</version>
+  <version>1.1.0</version>
   <description>
-    ROS 2 Jazzy C++ steering bridge for red_damvi: subscribes to the VESC-bound normalized steering topic
-    (commands/servo/position, std_msgs/Float64) and drives a servo through an RP2350-Zero USB-CDC actuator
-    instead of the VESC servo output. Uses the same steering parameters as the red_damvi VESC config.
+    ROS 2 Jazzy C++ steering bridge for red_damvi: forwards commands/servo/position (normalized VESC servo position)
+    over USB CDC to an RP2350-Zero that generates servo PWM on GPIO15. Signal loss turns the pulse output OFF.
   </description>
   <maintainer email="tlswotj4636@naver.com">JaeSeo Shin</maintainer>
   <license>MIT</license>
@@ -17,12 +16,10 @@
   <depend>rclcpp</depend>
   <depend>std_msgs</depend>
   <depend>rcl_interfaces</depend>
-  <depend>ackermann_msgs</depend>
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
-
-  <test_depend>ament_cmake_gtest</test_depend>
+  <exec_depend>f1tenth_stack</exec_depend>
 
   <export>
     <build_type>ament_cmake</build_type>
